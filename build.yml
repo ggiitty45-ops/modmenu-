@@ -49,6 +49,8 @@ jobs:
           cp modinfo.json pkg/
           cp out/ModMenu.dll pkg/
           cp ModMenu.xdb pkg/Assets/ 2>/dev/null || cp Assets/ModMenu.xdb pkg/Assets/
+          mkdir -p pkg/Assets/Fonts
+          cp ModMenuFont.png ModMenuFont.lst pkg/Assets/Fonts/ || echo "::warning::font files not found, the menu will use the game font"
           cd pkg
           zip -r ../ModMenu.scmod .
 

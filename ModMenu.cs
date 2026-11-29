@@ -66,7 +66,10 @@ namespace Game
         {
             foreach (Component component in player.Entity.Components)
             {
-                if (component.GetType().Name == typeName) return component;
+                for (Type type = component.GetType(); type != null; type = type.BaseType)
+                {
+                    if (type.Name == typeName) return component;
+                }
             }
             return null;
         }
@@ -127,6 +130,7 @@ namespace Game
         static object Convert(object value, Type type)
         {
             Type real = Nullable.GetUnderlyingType(type) ?? type;
+            if (value != null && real.IsInstanceOfType(value)) return value;
             return System.Convert.ChangeType(value, real);
         }
 
@@ -149,6 +153,132 @@ namespace Game
     }
 
     // ------------------------------------------------------------------
+    // Standard English font for the menu (Assets/Fonts/ModMenuFont.*).
+    // The Thai language mod replaces the game's main font with a decorative
+    // one, so English text is drawn with our own plain font instead. Text
+    // that contains non-ASCII characters (for example Thai item names) keeps
+    // the game's normal font, because our font only has English letters.
+    // ------------------------------------------------------------------
+    public static class UiFont
+    {
+        const string FontName = "Fonts/ModMenuFont";
+
+        class Holder { public object Font; }
+
+        static readonly ConditionalWeakTable<object, Holder> s_defaults = new ConditionalWeakTable<object, Holder>();
+        static readonly HashSet<string> s_missing = new HashSet<string>();
+        static object s_font;
+        static bool s_loaded;
+
+        static object Font
+        {
+            get
+            {
+                if (!s_loaded)
+                {
+                    s_loaded = true;
+                    s_font = LoadFont();
+                    Log.Information("[ModMenu] English font: " + (s_font != null ? "loaded" : "not available, using the game font"));
+                }
+                return s_font;
+            }
+        }
+
+        static object LoadFont()
+        {
+            List<Type> holders = new List<Type>();
+            foreach (Assembly assembly in new[] { typeof(ComponentPlayer).Assembly, typeof(Engine.Media.BitmapFont).Assembly })
+            {
+                Type[] types;
+                try { types = assembly.GetTypes(); }
+                catch (ReflectionTypeLoadException e) { types = e.Types; }
+                catch (Exception) { continue; }
+                foreach (Type type in types)
+                {
+                    if (type != null && (type.Name == "ContentCache" || type.Name == "ContentManager")) holders.Add(type);
+                }
+            }
+
+            foreach (Type holder in holders)
+            {
+                foreach (MethodInfo method in holder.GetMethods(BindingFlags.Public | BindingFlags.Static))
+                {
+                    if (method.Name != "Get" || !method.IsGenericMethodDefinition) continue;
+                    ParameterInfo[] parameters = method.GetParameters();
+                    if (parameters.Length == 0 || parameters[0].ParameterType != typeof(string)) continue;
+
+                    bool others = true;
+                    for (int i = 1; i < parameters.Length; i++) if (!parameters[i].IsOptional) others = false;
+                    if (!others) continue;
+
+                    try
+                    {
+                        object[] args = new object[parameters.Length];
+                        args[0] = FontName;
+                        for (int i = 1; i < args.Length; i++) args[i] = Type.Missing;
+                        object font = method.MakeGenericMethod(typeof(Engine.Media.BitmapFont)).Invoke(null, args);
+                        if (font != null) return font;
+                    }
+                    catch (Exception e)
+                    {
+                        Log.Warning("[ModMenu] font load via " + holder.Name + " failed: " + (e.InnerException ?? e).Message);
+                    }
+                }
+            }
+            return null;
+        }
+
+        static bool IsAscii(string text)
+        {
+            if (text == null) return true;
+            foreach (char c in text) if (c > 126) return false;
+            return true;
+        }
+
+        static object DefaultOf(object widget)
+        {
+            if (!s_defaults.TryGetValue(widget, out Holder holder))
+            {
+                holder = new Holder { Font = Rf.Get(widget, "Font") };
+                s_defaults.Add(widget, holder);
+            }
+            return holder.Font;
+        }
+
+        // Use our font when the text is plain English, the game font otherwise.
+        public static void Fit(object widget, string text)
+        {
+            object font = Font;
+            if (font == null || widget == null) return;
+            if (!Rf.HasMember(widget, "Font"))
+            {
+                if (s_missing.Add(widget.GetType().Name))
+                    Log.Information("[ModMenu] " + widget.GetType().Name + " has no Font property");
+                return;
+            }
+            object fallback = DefaultOf(widget);
+            Rf.Set(widget, "Font", IsAscii(text) ? font : (fallback ?? font));
+        }
+
+        // Applies the font to every label and button under a widget.
+        public static void ApplyTree(object root, HashSet<object> keepDefault)
+        {
+            if (root == null || Font == null) return;
+            if (keepDefault != null && keepDefault.Contains(root)) return;
+
+            string typeName = root.GetType().Name;
+            if (typeName == "LabelWidget" || typeName == "BevelledButtonWidget" || typeName == "ButtonWidget")
+                Fit(root, Rf.Get(root, "Text") as string);
+
+            IEnumerable children = Rf.Get(root, "Children") as IEnumerable;
+            if (children == null) return;
+            List<object> snapshot = new List<object>();
+            foreach (object child in children) snapshot.Add(child);
+            foreach (object child in snapshot) ApplyTree(child, keepDefault);
+        }
+    }
+
+    // ------------------------------------------------------------------
     // The "MOD" button next to the crouch button (right side of screen).
     // It also applies the cheat toggles every frame.
     // ------------------------------------------------------------------
@@ -163,6 +293,7 @@ namespace Game
         public bool Fly;
         public double? LevelLock;
         public readonly List<VarFrozen> Frozen = new List<VarFrozen>();
+        public Vector3? SavedSpot;
 
         public readonly ComponentPlayer Player;
         readonly BevelledButtonWidget m_button;
@@ -187,6 +318,7 @@ namespace Game
 
             m_button = new BevelledButtonWidget { Text = "MOD", Size = new Vector2(82f, 46f) };
             AddChildren(m_button);
+            UiFont.ApplyTree(this, null);
         }
 
         // Finds where the game keeps the player's level (searched once).
@@ -197,6 +329,7 @@ namespace Game
                 m_levelSearched = true;
                 object[] targets =
                 {
+                    Rf.Get(Player, "PlayerData"),
                     Rf.FindComponent(Player, "ComponentLevel"),
                     Rf.Get(Player, "PlayerStats")
                 };
@@ -227,9 +360,21 @@ namespace Game
 
         public string LevelDiagnostics()
         {
-            object a = Rf.FindComponent(Player, "ComponentLevel");
-            object b = Rf.Get(Player, "PlayerStats");
-            return "ComponentLevel: " + Rf.ListMembers(a, "level") + "  |  PlayerStats: " + Rf.ListMembers(b, "level");
+            object a = Rf.Get(Player, "PlayerData");
+            object b = Rf.FindComponent(Player, "ComponentLevel");
+            return "PlayerData: " + Rf.ListMembers(a, "level") + "  |  ComponentLevel: " + Rf.ListMembers(b, "level");
+        }
+
+        readonly Dictionary<string, Component> m_found = new Dictionary<string, Component>();
+
+        public Component Find(string typeName)
+        {
+            if (!m_found.TryGetValue(typeName, out Component component))
+            {
+                component = Rf.FindComponent(Player, typeName);
+                m_found[typeName] = component;
+            }
+            return component;
         }
 
         void Cache()
@@ -300,14 +445,58 @@ namespace Game
         }
 
         const int PageSize = 5;
-        const int TabCount = 5;
-        static readonly string[] TabNames = { "Items", "Level", "Immortal", "Fly", "Editor" };
+        const int TabCount = 6;
+        static readonly string[] TabNames = { "Items", "Level", "God", "Fly", "Stats", "Warp" };
 
         static Dictionary<string, List<Entry>> s_byCategory;
         static List<string> s_categories;
 
         readonly ModMenuLauncher m_launcher;
-        readonly ModMenuEditor m_editor;
+        // stats tab
+        class StatDef
+        {
+            public string Label;
+            public string Component;
+            public string Member;
+            public double Step;
+            public double Min;
+            public double Max;
+            public double Reset;
+        }
+
+        static readonly StatDef[] Stats =
+        {
+            new StatDef { Label = "Health", Component = "ComponentHealth", Member = "Health", Step = 0.1, Min = 0, Max = 1, Reset = 1 },
+            new StatDef { Label = "Breath", Component = "ComponentHealth", Member = "Air", Step = 0.1, Min = 0, Max = 1, Reset = 1 },
+            new StatDef { Label = "Food", Component = "ComponentVitalStats", Member = "Food", Step = 0.1, Min = 0, Max = 1, Reset = 1 },
+            new StatDef { Label = "Stamina", Component = "ComponentVitalStats", Member = "Stamina", Step = 0.1, Min = 0, Max = 1, Reset = 1 },
+            new StatDef { Label = "Sleep", Component = "ComponentVitalStats", Member = "Sleep", Step = 0.1, Min = 0, Max = 1, Reset = 1 },
+            new StatDef { Label = "Temperature", Component = "ComponentVitalStats", Member = "Temperature", Step = 1, Min = 0, Max = 24, Reset = 12 },
+            new StatDef { Label = "Wetness", Component = "ComponentVitalStats", Member = "Wetness", Step = 0.1, Min = 0, Max = 1, Reset = 0 },
+            new StatDef { Label = "Attack power", Component = "ComponentMiner", Member = "AttackPower", Step = 1, Min = 0, Max = 1000, Reset = 1 }
+        };
+
+        BevelledButtonWidget[] m_statValue;
+        BevelledButtonWidget[] m_statMinus;
+        BevelledButtonWidget[] m_statPlus;
+        BevelledButtonWidget[] m_statReset;
+        int m_statTick;
+
+        // warp tab
+        LabelWidget m_warpPosition;
+        LabelWidget m_warpSaved;
+        BevelledButtonWidget[] m_warpShift;
+        BevelledButtonWidget m_warpType;
+        BevelledButtonWidget m_warpSpawn;
+        BevelledButtonWidget m_warpSave;
+        BevelledButtonWidget m_warpGoSaved;
+
+        static readonly string[] WarpLabels = { "X -50", "X +50", "Z -50", "Z +50", "Up +10", "Up +50", "Down -10", "Down -50" };
+        static readonly float[][] WarpDeltas =
+        {
+            new[] { -50f, 0f, 0f }, new[] { 50f, 0f, 0f }, new[] { 0f, 0f, -50f }, new[] { 0f, 0f, 50f },
+            new[] { 0f, 10f, 0f }, new[] { 0f, 50f, 0f }, new[] { 0f, -10f, 0f }, new[] { 0f, -50f, 0f }
+        };
         readonly ComponentPlayer m_player;
 
         // common
@@ -404,7 +593,7 @@ namespace Game
             StackPanelWidget tabs = new StackPanelWidget { Direction = LayoutDirection.Horizontal };
             for (int i = 0; i < TabCount; i++)
             {
-                m_tabButtons[i] = new BevelledButtonWidget { Size = new Vector2(118f, 38f), Margin = new Vector2(3f, 2f) };
+                m_tabButtons[i] = new BevelledButtonWidget { Size = new Vector2(98f, 38f), Margin = new Vector2(3f, 2f) };
                 tabs.AddChildren(m_tabButtons[i]);
             }
             content.AddChildren(tabs);
@@ -503,9 +692,9 @@ namespace Game
             fly.AddChildren(new LabelWidget { Text = "Jump to go up. If nothing happens, tell the developer.", Color = dim, FontScale = 0.7f, Margin = new Vector2(4f, 8f) });
             m_panels[3] = fly;
 
-            // ---- tab 4: variable editor ----
-            m_editor = new ModMenuEditor(m_launcher);
-            m_panels[4] = m_editor.Root;
+            // ---- tab 4: stats, tab 5: warp ----
+            m_panels[4] = BuildStatsPanel(dim);
+            m_panels[5] = BuildWarpPanel(dim);
 
             for (int i = 0; i < TabCount; i++)
                 content.AddChildren(m_panels[i]);
@@ -515,6 +704,10 @@ namespace Game
             content.AddChildren(m_statusLabel);
 
             window.AddChildren(content);
+
+            HashSet<object> keepGameFont = new HashSet<object>();
+            foreach (BevelledButtonWidget rowButton in m_rowButtons) keepGameFont.Add(rowButton);
+            UiFont.ApplyTree(window, keepGameFont);
             AddChildren(window);
 
             RefreshAmountButtons();
@@ -578,7 +771,8 @@ namespace Game
             }
             if (tab == 0) RefreshPage();
             else if (tab == 1) RefreshLevel();
-            else if (tab == 4) { m_statusLabel.Text = ""; m_editor.Refresh(); }
+            else if (tab == 4) { m_statusLabel.Text = ""; RefreshStats(); }
+            else if (tab == 5) { m_statusLabel.Text = ""; RefreshWarp(); }
             else m_statusLabel.Text = "";
         }
 
@@ -588,6 +782,7 @@ namespace Game
             int count = s_categories.Count;
             m_categoryIndex = ((index % count) + count) % count;
             m_categoryLabel.Text = s_categories[m_categoryIndex];
+            UiFont.Fit(m_categoryLabel, m_categoryLabel.Text);
             ApplyFilter();
         }
 
@@ -629,6 +824,7 @@ namespace Game
             string filterText = m_filter.Length == 0 ? "" : "  |  filter: " + m_filter;
             string selectedText = m_selected == null ? "" : "  |  selected: " + m_selected.Name;
             m_statusLabel.Text = m_filtered.Count + " items" + filterText + selectedText;
+            UiFont.Fit(m_statusLabel, m_statusLabel.Text);
         }
 
         void RefreshAmountButtons()
@@ -707,6 +903,232 @@ namespace Game
             m_flyButton.Text = "Fly: " + (m_launcher.Fly ? "ON" : "OFF");
         }
 
+        // ------------------------------------------------------------ stats / warp
+        void Msg(string text)
+        {
+            m_player.ComponentGui.DisplaySmallMessage(text, Color.White, false, false);
+        }
+
+        static string FormatNumber(double? value)
+        {
+            return value.HasValue ? value.Value.ToString("0.##", CultureInfo.InvariantCulture) : "n/a";
+        }
+
+        StackPanelWidget BuildStatsPanel(Color dim)
+        {
+            StackPanelWidget panel = new StackPanelWidget { Direction = LayoutDirection.Vertical };
+            int count = Stats.Length;
+            m_statValue = new BevelledButtonWidget[count];
+            m_statMinus = new BevelledButtonWidget[count];
+            m_statPlus = new BevelledButtonWidget[count];
+            m_statReset = new BevelledButtonWidget[count];
+
+            for (int i = 0; i < count; i++)
+            {
+                StackPanelWidget row = new StackPanelWidget { Direction = LayoutDirection.Horizontal };
+                row.AddChildren(Centered(new LabelWidget { Text = Stats[i].Label, Color = Color.White }, 170f, 36f));
+                m_statMinus[i] = new BevelledButtonWidget { Text = "-", Size = new Vector2(56f, 34f), Margin = new Vector2(3f, 1f) };
+                m_statValue[i] = new BevelledButtonWidget { Size = new Vector2(130f, 34f), Margin = new Vector2(3f, 1f) };
+                m_statPlus[i] = new BevelledButtonWidget { Text = "+", Size = new Vector2(56f, 34f), Margin = new Vector2(3f, 1f) };
+                m_statReset[i] = new BevelledButtonWidget { Text = "Reset", Size = new Vector2(90f, 34f), Margin = new Vector2(3f, 1f) };
+                row.AddChildren(m_statMinus[i]);
+                row.AddChildren(m_statValue[i]);
+                row.AddChildren(m_statPlus[i]);
+                row.AddChildren(m_statReset[i]);
+                panel.AddChildren(row);
+            }
+
+            panel.AddChildren(new LabelWidget { Text = "Tap a number to type a value. Health, food etc. are 0 to 1.", Color = dim, FontScale = 0.7f, Margin = new Vector2(4f, 4f) });
+            return panel;
+        }
+
+        double? ReadStat(StatDef def)
+        {
+            object value = Rf.Get(m_launcher.Find(def.Component), def.Member);
+            if (value == null) return null;
+            try { return System.Convert.ToDouble(value); }
+            catch (Exception) { return null; }
+        }
+
+        void WriteStat(StatDef def, double value)
+        {
+            value = Math.Round(Math.Max(def.Min, Math.Min(def.Max, value)), 3);
+            if (!Rf.Set(m_launcher.Find(def.Component), def.Member, (float)value))
+                Msg("Not available: " + def.Label);
+        }
+
+        void ChangeStat(StatDef def, double delta)
+        {
+            double? current = ReadStat(def);
+            if (!current.HasValue)
+            {
+                Msg("Not available: " + def.Label);
+                return;
+            }
+            WriteStat(def, current.Value + delta);
+            RefreshStats();
+        }
+
+        void RefreshStats()
+        {
+            for (int i = 0; i < Stats.Length; i++)
+                m_statValue[i].Text = FormatNumber(ReadStat(Stats[i]));
+        }
+
+        void UpdateStats()
+        {
+            for (int i = 0; i < Stats.Length; i++)
+            {
+                StatDef def = Stats[i];
+                if (m_statMinus[i].IsClicked) ChangeStat(def, -def.Step);
+                if (m_statPlus[i].IsClicked) ChangeStat(def, def.Step);
+                if (m_statReset[i].IsClicked)
+                {
+                    WriteStat(def, def.Reset);
+                    RefreshStats();
+                }
+                if (m_statValue[i].IsClicked)
+                {
+                    DialogsManager.ShowDialog(m_player.GuiWidget, new TextBoxDialog("Set " + def.Label, FormatNumber(ReadStat(def)), 10, text =>
+                    {
+                        if (double.TryParse((text ?? "").Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out double typed))
+                        {
+                            WriteStat(def, typed);
+                            RefreshStats();
+                        }
+                    }));
+                }
+            }
+
+            if (++m_statTick % 15 == 0) RefreshStats();
+        }
+
+        StackPanelWidget BuildWarpPanel(Color dim)
+        {
+            StackPanelWidget panel = new StackPanelWidget { Direction = LayoutDirection.Vertical };
+            m_warpPosition = new LabelWidget { Color = Color.White, Margin = new Vector2(4f, 6f) };
+            m_warpSaved = new LabelWidget { Color = dim, FontScale = 0.8f, Margin = new Vector2(4f, 2f) };
+            panel.AddChildren(m_warpPosition);
+            panel.AddChildren(m_warpSaved);
+
+            m_warpShift = new BevelledButtonWidget[WarpLabels.Length];
+            for (int rowStart = 0; rowStart < WarpLabels.Length; rowStart += 4)
+            {
+                StackPanelWidget row = new StackPanelWidget { Direction = LayoutDirection.Horizontal };
+                for (int i = rowStart; i < rowStart + 4; i++)
+                {
+                    m_warpShift[i] = new BevelledButtonWidget { Text = WarpLabels[i], Size = new Vector2(120f, 42f), Margin = new Vector2(3f, 4f) };
+                    row.AddChildren(m_warpShift[i]);
+                }
+                panel.AddChildren(row);
+            }
+
+            StackPanelWidget row3 = new StackPanelWidget { Direction = LayoutDirection.Horizontal };
+            m_warpType = new BevelledButtonWidget { Text = "Type x,y,z", Size = new Vector2(190f, 42f), Margin = new Vector2(3f, 4f) };
+            m_warpSpawn = new BevelledButtonWidget { Text = "Go to spawn", Size = new Vector2(190f, 42f), Margin = new Vector2(3f, 4f) };
+            row3.AddChildren(m_warpType);
+            row3.AddChildren(m_warpSpawn);
+            panel.AddChildren(row3);
+
+            StackPanelWidget row4 = new StackPanelWidget { Direction = LayoutDirection.Horizontal };
+            m_warpSave = new BevelledButtonWidget { Text = "Save this spot", Size = new Vector2(190f, 42f), Margin = new Vector2(3f, 4f) };
+            m_warpGoSaved = new BevelledButtonWidget { Text = "Go to saved spot", Size = new Vector2(190f, 42f), Margin = new Vector2(3f, 4f) };
+            row4.AddChildren(m_warpSave);
+            row4.AddChildren(m_warpGoSaved);
+            panel.AddChildren(row4);
+
+            return panel;
+        }
+
+        bool TryGetPosition(out Vector3 position)
+        {
+            object value = Rf.Get(m_launcher.Find("ComponentBody"), "Position");
+            if (value is Vector3 found)
+            {
+                position = found;
+                return true;
+            }
+            position = new Vector3(0f, 0f, 0f);
+            return false;
+        }
+
+        void Teleport(Vector3 position)
+        {
+            Component body = m_launcher.Find("ComponentBody");
+            if (!Rf.Set(body, "Position", position))
+            {
+                Msg("Cannot move the player");
+                return;
+            }
+            Rf.Set(body, "Velocity", new Vector3(0f, 0f, 0f));
+            RefreshWarp();
+        }
+
+        static string FormatVector(Vector3 v)
+        {
+            return v.X.ToString("0.#", CultureInfo.InvariantCulture) + ", "
+                + v.Y.ToString("0.#", CultureInfo.InvariantCulture) + ", "
+                + v.Z.ToString("0.#", CultureInfo.InvariantCulture);
+        }
+
+        void RefreshWarp()
+        {
+            m_warpPosition.Text = TryGetPosition(out Vector3 position) ? "Position: " + FormatVector(position) : "Position: not available";
+            m_warpSaved.Text = m_launcher.SavedSpot.HasValue ? "Saved spot: " + FormatVector(m_launcher.SavedSpot.Value) : "No saved spot yet";
+        }
+
+        void UpdateWarp()
+        {
+            for (int i = 0; i < m_warpShift.Length; i++)
+            {
+                if (m_warpShift[i].IsClicked && TryGetPosition(out Vector3 current))
+                {
+                    float[] d = WarpDeltas[i];
+                    Teleport(new Vector3(current.X + d[0], current.Y + d[1], current.Z + d[2]));
+                }
+            }
+
+            if (m_warpSave.IsClicked && TryGetPosition(out Vector3 here))
+            {
+                m_launcher.SavedSpot = here;
+                Msg("Spot saved");
+                RefreshWarp();
+            }
+
+            if (m_warpGoSaved.IsClicked)
+            {
+                if (m_launcher.SavedSpot.HasValue) Teleport(m_launcher.SavedSpot.Value);
+                else Msg("Nothing saved yet");
+            }
+
+            if (m_warpSpawn.IsClicked)
+            {
+                object spawn = Rf.Get(Rf.Get(m_player, "PlayerData"), "SpawnPosition");
+                if (spawn is Vector3 spawnPosition) Teleport(new Vector3(spawnPosition.X, spawnPosition.Y + 1f, spawnPosition.Z));
+                else Msg("Spawn position not found");
+            }
+
+            if (m_warpType.IsClicked)
+            {
+                string initial = TryGetPosition(out Vector3 now) ? FormatVector(now).Replace(" ", "") : "";
+                DialogsManager.ShowDialog(m_player.GuiWidget, new TextBoxDialog("Go to x,y,z", initial, 40, text =>
+                {
+                    string[] parts = (text ?? "").Split(',');
+                    if (parts.Length == 3
+                        && float.TryParse(parts[0].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float x)
+                        && float.TryParse(parts[1].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float y)
+                        && float.TryParse(parts[2].Trim(), NumberStyles.Float, CultureInfo.InvariantCulture, out float z))
+                    {
+                        Teleport(new Vector3(x, y, z));
+                    }
+                    else
+                    {
+                        Msg("Use the form x,y,z");
+                    }
+                }));
+            }
+        }
+
         // ------------------------------------------------------------ update
         public override void Update()
         {
@@ -723,7 +1145,8 @@ namespace Game
 
             if (m_tab == 0) UpdateItems();
             else if (m_tab == 1) UpdateLevel();
-            else if (m_tab == 4) m_editor.Update();
+            else if (m_tab == 4) UpdateStats();
+            else if (m_tab == 5) UpdateWarp();
             else UpdateToggles();
         }
 
